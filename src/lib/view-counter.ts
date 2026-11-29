@@ -10,20 +10,42 @@ const DEFAULT_FETCH_TIMEOUT_MS = 8000;
 // until the first one settles (cleared in finally below).
 const pendingViewIds = new Set<string>();
 
-// Hard timeout per HTTP request so a hung connection cannot leave the await
-// chain unresolved; the abort surfaces as an AbortError caught by the callers.
+// One timeout-bounded HTTP request: response status plus the already-read
+// body text.
+type FetchResult = { ok: boolean; status: number; text: string };
+
+// Hard timeout per HTTP request covering BOTH fetch() and res.text(), so a
+// hung connection or body read cannot leave the await chain unresolved. The
+// abortPromise race also covers mocks/runtimes where the signal is not wired
+// into fetch/text: even if they never observe the signal, the race rejects on
+// abort (signal.reason, falling back to a generic timeout error). The timer
+// and the abort listener are always cleared, so nothing leaks.
 async function fetchWithTimeout(
   fetchImpl: typeof fetch,
   url: string,
   init: RequestInit,
   timeoutMs: number,
-): Promise<Response> {
+): Promise<FetchResult> {
   const controller = new AbortController();
+  const { signal } = controller;
+  let rejectAbort!: (reason?: unknown) => void;
+  const abortPromise = new Promise<never>((_, reject) => {
+    rejectAbort = reject;
+  });
+  const onAbort = () =>
+    rejectAbort(signal.reason ?? new Error('Request timeout'));
+  signal.addEventListener('abort', onAbort);
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetchImpl(url, { ...init, signal: controller.signal });
+    const res = await Promise.race([
+      fetchImpl(url, { ...init, signal }),
+      abortPromise,
+    ]);
+    const text = await Promise.race([res.text(), abortPromise]);
+    return { ok: res.ok, status: res.status, text };
   } finally {
     clearTimeout(timer);
+    signal.removeEventListener('abort', onAbort);
   }
 }
 
@@ -53,10 +75,10 @@ function markSessionMarker(storageKey: string): void {
  * (atomic); only when the RPC is missing (404 / PGRST202) does it fall back to
  * a compare-and-set read-modify-write loop on posts.views (max 5 attempts,
  * `is_visible=eq.true` filter, `Prefer: return=representation`). The session
- * marker is written only after an increment is confirmed. Each HTTP request is
- * bounded by an AbortController timeout (8s default, `config.timeoutMs` to
- * override), so a hung request resolves to false and releases the in-flight
- * guard.
+ * marker is written only after an increment is confirmed. Each HTTP request
+ * (fetch and body read alike) is bounded by an AbortController timeout (8s
+ * default, `config.timeoutMs` to override), so a hung request resolves to
+ * false and releases the in-flight guard.
  */
 export async function incrementPostViews(
   postId: string | number,
@@ -99,10 +121,9 @@ export async function incrementPostViews(
     // 1st choice: atomic RPC. Anything other than a confirmed `true` response
     // is treated as "RPC not usable" only for 404 / PGRST202; other outcomes
     // stop here.
-    let rpcRes: Response;
-    let rpcText: string;
+    let rpc: FetchResult;
     try {
-      rpcRes = await fetchWithTimeout(
+      rpc = await fetchWithTimeout(
         fetch,
         `${url}/rest/v1/rpc/increment_post_views`,
         {
@@ -112,45 +133,42 @@ export async function incrementPostViews(
         },
         timeoutMs,
       );
-      rpcText = await rpcRes.text();
     } catch {
       return false;
     }
 
     let rpcParsed: unknown;
     try {
-      rpcParsed = JSON.parse(rpcText);
+      rpcParsed = JSON.parse(rpc.text);
     } catch {
       rpcParsed = undefined;
     }
-    if (rpcRes.ok && rpcParsed === true) {
+    if (rpc.ok && rpcParsed === true) {
       markSessionMarker(storageKey);
       return true;
     }
 
-    const rpcMissing =
-      rpcRes.status === 404 ||
-      (typeof rpcText === 'string' && rpcText.includes('PGRST202'));
+    const rpcMissing = rpc.status === 404 || rpc.text.includes('PGRST202');
     if (!rpcMissing) return false;
 
     // Fallback: CAS read-modify-write loop. Each attempt re-reads views, then
     // PATCHes cur+1 guarded by the read value; an empty result means another
     // writer won the race and the loop retries.
     for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
-      let selRes: Response;
+      let sel: FetchResult;
       let rows: unknown;
       try {
-        selRes = await fetchWithTimeout(
+        sel = await fetchWithTimeout(
           fetch,
           `${url}/rest/v1/posts?id=eq.${encodeURIComponent(id)}&is_visible=eq.true&select=views`,
           { headers, cache: 'no-store' },
           timeoutMs,
         );
-        rows = JSON.parse(await selRes.text());
+        rows = JSON.parse(sel.text);
       } catch {
         return false;
       }
-      if (!selRes.ok || !Array.isArray(rows) || !rows[0]) return false;
+      if (!sel.ok || !Array.isArray(rows) || !rows[0]) return false;
 
       let cur: number;
       let casFilter: string;
@@ -163,10 +181,10 @@ export async function incrementPostViews(
         casFilter = `&views=eq.${encodeURIComponent(String(cur))}`;
       }
 
-      let patchRes: Response;
+      let patch: FetchResult;
       let updated: unknown;
       try {
-        patchRes = await fetchWithTimeout(
+        patch = await fetchWithTimeout(
           fetch,
           `${url}/rest/v1/posts?id=eq.${encodeURIComponent(id)}&is_visible=eq.true${casFilter}`,
           {
@@ -176,11 +194,11 @@ export async function incrementPostViews(
           },
           timeoutMs,
         );
-        updated = JSON.parse(await patchRes.text());
+        updated = JSON.parse(patch.text);
       } catch {
         return false;
       }
-      if (!patchRes.ok || !Array.isArray(updated)) return false;
+      if (!patch.ok || !Array.isArray(updated)) return false;
       if (updated.length > 0) {
         markSessionMarker(storageKey);
         return true;

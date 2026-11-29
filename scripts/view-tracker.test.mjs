@@ -472,3 +472,58 @@ test('(f-timeout) 요청이 timeoutMs 초과 hang → abort로 false·미기록�
     }
   }
 });
+
+// Regression: the timeout must also cover res.text(). A response whose body
+// read never settles and ignores AbortSignal (as some mocks/runtimes do) must
+// still resolve to false after timeoutMs with the same guarantees: sessionStorage
+// untouched, pendingViewIds released, and the same id countable again.
+test('(f-timeout-body) res.text()가 영구 pending → timeoutMs 후 false·미기록·pending 해제, 재호출 성공', async () => {
+  // fetch는 즉시 ok 응답을 주지만 text()는 영구 pending(AbortSignal 무시)
+  const HANGING_RES = () => ({
+    ok: true,
+    status: 200,
+    text: () => new Promise(() => {}),
+  });
+
+  // hang 위치: RPC POST 본문 / CAS GET 본문 / CAS PATCH 본문
+  for (const stage of ['rpc', 'cas-get', 'cas-patch']) {
+    const db = { views: 5 };
+    const h = createHarness();
+    let hang = true; // abort 확인 후 정상 응답으로 전환
+    h.setFetch(call => {
+      const callStage = call.url.endsWith('/rpc/increment_post_views')
+        ? 'rpc'
+        : call.method === 'GET'
+          ? 'cas-get'
+          : 'cas-patch';
+      if (hang && callStage === stage) return HANGING_RES();
+      return dbFetch(db, { rpc: 404 })(call);
+    });
+
+    // 첫 호출: timeoutMs(20ms) 경과 후 abort → false, sessionStorage 미기록
+    const started = Date.now();
+    assert.equal(
+      await h.counter.incrementPostViews(UUID, { timeoutMs: 20 }),
+      false,
+      `${stage} 본문 hang`,
+    );
+    assert.ok(Date.now() - started >= 20, 'abort는 timeoutMs 경과 후 발생');
+    assert.equal(h.state.setItemCalls, 0);
+    assert.equal(h.storage.has(`viewed_post_${UUID}`), false);
+
+    // pendingViewIds가 해제되어 같은 UUID 재호출이 정상 처리됨 (CAS 경로)
+    hang = false;
+    assert.equal(
+      await h.counter.incrementPostViews(UUID, { timeoutMs: 20 }),
+      true,
+    );
+    assert.equal(h.storage.get(`viewed_post_${UUID}`), '1');
+    assert.equal(h.state.setItemCalls, 1);
+    assert.equal(db.views, 6);
+    // cas-patch hang 때 첫 호출의 PATCH가 기록되어 재호출 포함 총 2회
+    assert.equal(
+      h.calls.filter(c => c.method === 'PATCH').length,
+      stage === 'cas-patch' ? 2 : 1,
+    );
+  }
+});
