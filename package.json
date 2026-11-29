@@ -11,6 +11,7 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "audit:live": "node scripts/audit-live-discovery.mjs",
+    "test": "node --test scripts/view-tracker.test.mjs",
     "validate": "pnpm typecheck && pnpm lint",
     "prepare": "husky"
   },
