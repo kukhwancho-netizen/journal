@@ -71,6 +71,9 @@ function createHarness({
   };
 
   const sandbox = {
+    AbortController,
+    setTimeout,
+    clearTimeout,
     fetch: (url, init = {}) => {
       const call = {
         method: init.method || 'GET',
@@ -78,6 +81,7 @@ function createHarness({
         headers: init.headers || {},
         body: init.body,
         cache: init.cache,
+        signal: init.signal,
       };
       calls.push(call);
       if (!state.fetchImpl) throw new Error('unexpected fetch: ' + call.url);
@@ -413,4 +417,58 @@ test('(e) 잘못된 ID 차단 + page.tsx ViewTracker 배선 확인', async () =>
   assert.equal(h.state.setItemCalls, 0);
 
   assert.match(pageSrc, /<ViewTracker postId=\{post\.id\} \/>/);
+});
+
+// Regression (Luna r1 P2): hung requests must resolve via the AbortController
+// timeout — return false, leave sessionStorage untouched, release
+// pendingViewIds — so the same id can be counted again afterwards.
+test('(f-timeout) 요청이 timeoutMs 초과 hang → abort로 false·미기록·pending 해제, 재호출 성공', async () => {
+  // RPC 경로: RPC POST가 hang → abort.
+  // CAS 경로: RPC 404 직후 CAS GET이 hang → abort.
+  for (const casRecovery of [false, true]) {
+    const db = { views: 5 };
+    const h = createHarness();
+    let hang = true; // abort 확인 후 정상 응답으로 전환
+    h.setFetch(call => {
+      if (hang && (!casRecovery || call.method === 'GET')) {
+        return new Promise((_, reject) => {
+          call.signal.addEventListener('abort', () =>
+            reject(call.signal.reason),
+          );
+        });
+      }
+      return dbFetch(db, {
+        rpc: casRecovery ? 404 : { status: 200, body: 'true' },
+      })(call);
+    });
+
+    // 첫 호출: timeoutMs(20ms) 경과 후 abort → false, sessionStorage 미기록
+    const started = Date.now();
+    assert.equal(
+      await h.counter.incrementPostViews(UUID, { timeoutMs: 20 }),
+      false,
+      casRecovery ? 'CAS hang' : 'RPC hang',
+    );
+    assert.ok(Date.now() - started >= 20, 'abort는 timeoutMs 경과 후 발생');
+    assert.ok(h.calls[0].signal, 'fetch에 AbortSignal 전달');
+    assert.equal(h.state.setItemCalls, 0);
+    assert.equal(h.storage.has(`viewed_post_${UUID}`), false);
+    assert.equal(h.calls.length, casRecovery ? 2 : 1);
+
+    // pendingViewIds가 해제되어 같은 UUID 재호출이 정상 처리됨
+    hang = false;
+    assert.equal(
+      await h.counter.incrementPostViews(UUID, { timeoutMs: 20 }),
+      true,
+    );
+    assert.equal(h.storage.get(`viewed_post_${UUID}`), '1');
+    assert.equal(h.state.setItemCalls, 1);
+    if (casRecovery) {
+      assert.equal(db.views, 6);
+      assert.equal(h.calls.filter(c => c.method === 'PATCH').length, 1);
+    } else {
+      assert.equal(db.views, 5, 'RPC 경로는 db를 거치지 않음');
+      assert.equal(h.calls.length, 2);
+    }
+  }
 });
